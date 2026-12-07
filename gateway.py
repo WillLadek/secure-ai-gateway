@@ -1,4 +1,4 @@
-"""Run a local gateway in front of a simulated AI backend."""
+"""Run a local gateway in front of a simulated or Ollama backend."""
 
 import hmac
 import json
@@ -6,6 +6,8 @@ import os
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from ollama_backend import BackendUnavailable, OllamaBackend
 
 MAX_REQUEST_BYTES = 8192
 DEMO_SECRET_MARKER = "DEMO_SECRET_"
@@ -34,7 +36,6 @@ def create_server(api_key, port=8000, backend=simulated_model, audit=write_audit
             if self.path != "/chat":
                 self.reply(HTTPStatus.NOT_FOUND, "reject", "unknown_route")
                 return
-
 
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -82,7 +83,12 @@ def create_server(api_key, port=8000, backend=simulated_model, audit=write_audit
                 self.reply(HTTPStatus.FORBIDDEN, "block", "demo_secret_detected")
                 return
 
-            answer = backend(prompt)
+            try:
+                answer = backend(prompt)
+            except BackendUnavailable:
+                self.reply(HTTPStatus.SERVICE_UNAVAILABLE, "error", "backend_unavailable")
+                return
+
             self.reply(HTTPStatus.OK, "allow", "forwarded", answer=answer)
 
         def reply(self, status, decision, reason, **fields):
@@ -104,8 +110,19 @@ def main():
     if not key:
         raise SystemExit("Set GATEWAY_DEMO_KEY before starting the server.")
 
-    with create_server(key) as server:
-        print("Listening at http://127.0.0.1:8000/chat", flush=True)
+    model = os.environ.get("GATEWAY_OLLAMA_MODEL", "").strip()
+    backend = simulated_model
+    backend_label = "simulated model"
+    if model:
+        try:
+            port = int(os.environ.get("GATEWAY_OLLAMA_PORT", "11434"))
+            backend = OllamaBackend(model, port).generate
+        except ValueError as error:
+            raise SystemExit(f"Invalid GATEWAY_OLLAMA_PORT: {error}") from None
+        backend_label = f"Ollama model {model}"
+
+    with create_server(key, backend=backend) as server:
+        print(f"Listening at http://127.0.0.1:8000/chat ({backend_label})", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
