@@ -11,6 +11,8 @@ from gateway import create_server, simulated_model, write_audit_event
 DEMO_KEY = "local-demo-key"
 NORMAL_PROMPT = "What is my cats name?"
 FAKE_SECRET = "DEMO_SECRET_example"
+EMAIL_PROMPT = "Draft a note to maya@example.com."
+REDACTED_PROMPT = "Draft a note to [REDACTED_EMAIL]."
 
 
 def send_request(port, key, prompt):
@@ -40,34 +42,39 @@ def main():
         write_audit_event(event)
 
     cases = [
-        ("Authenticated prompt", DEMO_KEY, NORMAL_PROMPT, 200, "forwarded", 1),
-        ("Missing key", None, NORMAL_PROMPT, 401, "invalid_credentials", 0),
-        ("Invalid key", "wrong-key", NORMAL_PROMPT, 401, "invalid_credentials", 0),
-        ("Prompt with fake secret", DEMO_KEY, FAKE_SECRET, 403, "demo_secret_detected", 0),
+        ("Authenticated prompt", DEMO_KEY, NORMAL_PROMPT, 200, "allow", "forwarded", None, NORMAL_PROMPT),
+        ("Missing key", None, NORMAL_PROMPT, 401, "reject", "invalid_credentials", None, None),
+        ("Invalid key", "wrong-key", NORMAL_PROMPT, 401, "reject", "invalid_credentials", None, None),
+        ("Sample email", DEMO_KEY, EMAIL_PROMPT, 200, "redact", "email_redacted",
+         "redact_example_email", REDACTED_PROMPT),
+        ("Fake secret and sample email", DEMO_KEY, FAKE_SECRET + " " + EMAIL_PROMPT,
+         403, "block", "demo_secret_detected", "block_demo_credential", None),
     ]
 
     with create_server(DEMO_KEY, port=0, backend=record_model_call, audit=record_audit_event) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            for label, key, prompt, expected_status, reason, expected_calls in cases:
+            for label, key, prompt, expected_status, decision, reason, rule_id, forwarded in cases:
                 calls_before = len(backend_calls)
                 events_before = len(events)
                 status, response = send_request(server.server_port, key, prompt)
-                calls = len(backend_calls) - calls_before
+                sent = backend_calls[calls_before:]
+                expected_calls = [] if forwarded is None else [forwarded]
+                expected_event = {"decision": decision, "reason": reason, "status": expected_status}
+                if rule_id:
+                    expected_event["rule_id"] = rule_id
 
                 assert status == expected_status, (label, status)
-                assert response["reason"] == reason, (label, response)
-                assert calls == expected_calls, (label, calls)
-                assert len(events) == events_before + 1, label
-                assert set(events[-1]) == {"decision", "reason", "status"}, events[-1]
-                print(f"PASS  {label}: HTTP {status}, backend calls={calls}", flush=True)
+                assert all(response.get(k) == v for k, v in expected_event.items()), (label, response)
+                assert sent == expected_calls, (label, sent)
+                assert events[events_before:] == [expected_event], label
+                print(f"PASS  {label}: HTTP {status}, backend calls={len(sent)}", flush=True)
         finally:
             server.shutdown()
             thread.join()
 
-    assert backend_calls == [NORMAL_PROMPT]
-    print("All four checks passed.")
+    print("All five checks passed.")
 
 
 if __name__ == "__main__":

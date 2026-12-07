@@ -1,25 +1,26 @@
 # Secure AI Gateway
 
-A local Python demo of the access and data checks a gateway can apply before it forwards a prompt to an AI backend. Each decision produces a structured audit record.
+A local Python gateway that checks API keys, applies two named rules to synthetic data, and records structured audit events. Run it with a simulator or a local Ollama model.
 
 ## Run the demo
 
-From the project directory, run this with Python 3.10 or later. The demo starts and stops its own local server and needs only the Python standard library.
+From the project directory, run this with Python 3.10 or later. The default demo starts and stops its own local server and uses the Python standard library.
 
 ```sh
 python demo.py
 ```
 
-On Windows, you can use `py -3 demo.py` or run the script with the full path to an installed Python executable.
+On Windows, you can use `py -3 demo.py` or the full path to an installed Python executable.
 
-| Request | Result | Backend calls |
-| --- | --- | --- |
-| Correct key and normal prompt | 200 Forwarded | 1 |
-| No key | 401 Rejected | 0 |
-| Invalid key | 401 Rejected | 0 |
-| Correct key and a prompt containing the fictional `DEMO_SECRET_` marker | 403 Blocked | 0 |
+| Request | Decision | Rule | Backend calls |
+| --- | --- | --- | --- |
+| Valid key and normal prompt | 200 Allow | — | 1 |
+| Missing key | 401 Reject | — | 0 |
+| Invalid key | 401 Reject | — | 0 |
+| Valid key and sample `example.com` email | 200 Redact | `redact_example_email` | 1, with `[REDACTED_EMAIL]` |
+| Valid key, fictional `DEMO_SECRET_` marker and sample email | 403 Block | `block_demo_credential` | 0 |
 
-The script sends real HTTP requests over loopback and checks each status, audit event, and backend call count.
+The tests send real loopback HTTP requests and check the exact prompt received by the backend, the status returned to the caller, and the metadata written to the audit log.
 
 ## Follow the request
 
@@ -27,29 +28,34 @@ The script sends real HTTP requests over loopback and checks each status, audit 
 flowchart TD
     Request[POST /chat] --> Auth{Valid demo key?}
     Auth -- No --> Reject[401 Reject]
-    Auth -- Yes --> Scan{Fake secret marker?}
-    Scan -- Yes --> Block[403 Block]
-    Scan -- No --> Forward[200 Simulated backend]
+    Auth -- Yes --> Scan{Check prompt policy}
+    Scan -- "Credential marker" --> Block[403 Block]
+    Scan -- "Sample email" --> Redact[Replace with REDACTED_EMAIL]
+    Scan -- "No match" --> Forward[Forward to backend]
+    Redact --> Forward
+    Forward -- "Backend error" --> Unavailable[503 Backend unavailable]
 ```
 
-- In `gateway.py`, follow `do_POST` from the authorization check through the prompt check to the single backend call.
-- In `demo.py`, look at how the script counts backend calls. That proves the upstream function never receives requests rejected by the gateway.
-- The audit event contains the decision, reason, and HTTP status. It includes no request text or keys.
+- `gateway.py` handles request validation, authentication, responses, and JSON audit events.
+- `prompt_policy.py` defines the two named rules. A block takes priority when both rules match.
+- `ollama_backend.py` calls the local [Ollama generate API](https://docs.ollama.com/api/generate) and maps upstream failures to a sanitized `503`.
+- Audit records include the decision, reason, status, and rule ID when a rule fires. They omit keys, prompt text, and model answers.
 
-This gateway runs on loopback and checks for one case-sensitive fictional marker. The default demo uses a simulated model. The marker demonstrates the block-and-audit path. A real deployment would need a defined authentication and data-protection policy.
+The policy is scoped to a fictional credential marker and sample addresses at `example.com`. It demonstrates request-side redaction and blocking in a loopback-only prototype.
 
-## Run the standalone server
+## Run with a local Ollama model
+
+Start Ollama and use an installed local model. This PowerShell example uses `qwen2.5:3b`. Leave `GATEWAY_OLLAMA_MODEL` unset for the simulator.
 
 ```powershell
-$env:GATEWAY_DEMO_KEY = 'choose-a-local-demo-key'
+$env:GATEWAY_DEMO_KEY = 'local-demo-key'
+$env:GATEWAY_OLLAMA_MODEL = 'qwen2.5:3b'
 python gateway.py
 ```
 
-The server listens on `127.0.0.1:8000`. Send a JSON body with a `prompt` field to `POST /chat` and use the same key in the `Authorization: Bearer` header.
+The server listens on `127.0.0.1:8000`. Ollama defaults to `127.0.0.1:11434`. Set `GATEWAY_OLLAMA_PORT` if your Ollama instance uses another local port.
 
-## Try the two decisions manually
-
-Run the standalone server with `GATEWAY_DEMO_KEY` set to `local-demo-key`. In a second PowerShell window, send a normal prompt.
+From a second PowerShell tab, send a normal prompt.
 
 ```powershell
 $request = @{
@@ -57,44 +63,33 @@ $request = @{
     Uri = 'http://127.0.0.1:8000/chat'
     Headers = @{ Authorization = 'Bearer local-demo-key' }
     ContentType = 'application/json'
-    Body = (@{ prompt = 'What is network segmentation?' } | ConvertTo-Json)
+    Body = (@{ prompt = 'Explain network segmentation in one sentence.' } | ConvertTo-Json)
 }
 Invoke-RestMethod @request
 ```
 
-The client shows `200`, `allow`, and `forwarded`. The local server emits a JSON audit event with the same decision.
-
-Keep the valid key and change the prompt to the fictional marker.
+Use the same key for the redaction and block cases.
 
 ```powershell
+$request.Body = (@{ prompt = 'Draft a note to maya@example.com.' } | ConvertTo-Json)
+Invoke-RestMethod @request
 $request.Body = (@{ prompt = 'DEMO_SECRET_example' } | ConvertTo-Json)
 Invoke-RestMethod @request
 ```
 
-PowerShell reports HTTP `403`. The gateway returns `block` with the reason `demo_secret_detected` and logs the decision. The automated demo verifies that the blocked prompt never reaches the simulated backend.
+PowerShell displays the deliberate `403` as an error. For the outage case, stop the Ollama test instance and send the normal prompt again. The gateway returns `503` with `backend_unavailable`.
 
-## Run with a local Ollama model
-
-Open Ollama or run `ollama serve` in a separate terminal if it is idle. Use an installed local model. The Windows example below uses `qwen2.5:3b`.
-
-```powershell
-ollama list
-$env:GATEWAY_DEMO_KEY = 'local-demo-key'
-$env:GATEWAY_OLLAMA_MODEL = 'qwen2.5:3b'
-python gateway.py
-```
-
-The gateway calls Ollama's [generate API](https://docs.ollama.com/api/generate) at `127.0.0.1:11434`. If your Ollama instance uses another local port, set `GATEWAY_OLLAMA_PORT` before starting the gateway.
-
-Use the two PowerShell requests above to see a generated answer and a blocked prompt. To verify what happens during an outage, stop the Ollama instance you started for the demo and resend the normal prompt. The client and gateway audit log should show `503` and `backend_unavailable`. The gateway uses the simulator when `GATEWAY_OLLAMA_MODEL` is unset.
-
-I ran the live check on Windows with `qwen2.5:3b`. The normal prompt returned a generated answer (`200`). The fake-secret marker returned `403` with zero model calls. After I stopped the Ollama test instance, the same normal request returned `503` with `backend_unavailable`.
-
-The integration tests send real local HTTP requests to a stand-in for Ollama. They verify the upstream call count and the sanitized `503` response.
+## Integration tests
 
 ```sh
 python -m unittest -v
 ```
+
+These include a local HTTP stand-in for Ollama that records the exact request it gets. The tests verify that blocked requests never arrive, only the redacted prompt reaches Ollama, and an upstream error produces a sanitized `503`.
+
+## Verified on Windows
+
+With `qwen2.5:3b`, I verified that a normal prompt returned `200`, a sample email was replaced before Qwen received it (`200 redact`), and a prompt matching both rules was blocked (`403`) with zero calls to Qwen. In a separate outage check, stopping Ollama produced `503 backend_unavailable`.
 
 ## Portfolio inspiration
 

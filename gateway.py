@@ -8,9 +8,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ollama_backend import BackendUnavailable, OllamaBackend
+from prompt_policy import inspect_prompt
 
 MAX_REQUEST_BYTES = 8192
-DEMO_SECRET_MARKER = "DEMO_SECRET_"
 
 
 def simulated_model(prompt):
@@ -79,20 +79,33 @@ def create_server(api_key, port=8000, backend=simulated_model, audit=write_audit
                 self.reply(HTTPStatus.BAD_REQUEST, "reject", "missing_prompt")
                 return
 
-            if DEMO_SECRET_MARKER in prompt:
-                self.reply(HTTPStatus.FORBIDDEN, "block", "demo_secret_detected")
+            inspection = inspect_prompt(prompt)
+            if inspection.decision == "block":
+                self.reply(
+                    HTTPStatus.FORBIDDEN, "block", "demo_secret_detected",
+                    rule_id=inspection.rule_id,
+                )
                 return
 
             try:
-                answer = backend(prompt)
+                answer = backend(inspection.prompt)
             except BackendUnavailable:
-                self.reply(HTTPStatus.SERVICE_UNAVAILABLE, "error", "backend_unavailable")
+                self.reply(
+                    HTTPStatus.SERVICE_UNAVAILABLE, "error", "backend_unavailable",
+                    rule_id=inspection.rule_id,
+                )
                 return
 
-            self.reply(HTTPStatus.OK, "allow", "forwarded", answer=answer)
+            reason = "email_redacted" if inspection.rule_id else "forwarded"
+            self.reply(
+                HTTPStatus.OK, inspection.decision, reason,
+                rule_id=inspection.rule_id, answer=answer,
+            )
 
-        def reply(self, status, decision, reason, **fields):
+        def reply(self, status, decision, reason, *, rule_id=None, **fields):
             event = {"decision": decision, "reason": reason, "status": int(status)}
+            if rule_id:
+                event["rule_id"] = rule_id
             audit(event)
 
             response = json.dumps({**event, **fields}).encode("utf-8")
