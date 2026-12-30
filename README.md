@@ -1,5 +1,17 @@
 # Secure AI Gateway
 
+## AI Security Command Center foundation
+
+The new command center extends the existing gateway with a browser dashboard, a metadata event feed, expiring human approvals, and a read-only API for a future ESP32 terminal. See [COMMAND_CENTER.md](COMMAND_CENTER.md) for setup, API details, limitations and the hardware roadmap. The original gateway and its demo below remain available.
+
+On Windows, open PowerShell in this repository and run:
+
+```powershell
+.\start-center.ps1
+```
+
+Open `http://127.0.0.1:8001`. The launcher generates three separate session credentials and displays them locally. Paste the client and reviewer keys into the dashboard. It uses a simulated backend by default; set `GATEWAY_OLLAMA_MODEL=qwen2.5:3b` in the environment to use your installed Ollama model.
+
 A local Python gateway that checks API keys, applies two named rules to synthetic data, and records structured audit events. Run it with a simulator or a local Ollama model.
 
 ## Run the demo
